@@ -41,6 +41,7 @@
     <select id="inActor">
       <option value="human" selected>人間</option>
       <option value="bot-l1">Bot Lv1</option>
+      <option value="bot-l2">Bot Lv2</option>
     </select>
   </label>
   <label>被験者ID <input id="inSubject" value="P01" size="8"></label>
@@ -948,7 +949,7 @@ function downloadLog() {
 $('inActor').addEventListener('change', () => {
   const isBot = $('inActor').value !== 'human';
   const v = $('inSubject').value.trim();
-  if (isBot && !/^BOT-/.test(v)) $('inSubject').value = 'BOT-L1';
+  if (isBot && (!/^BOT-/.test(v) || /^BOT-L\d$/.test(v))) $('inSubject').value = 'BOT-' + $('inActor').value.slice(4).toUpperCase();
   if (!isBot && /^BOT-/.test(v)) $('inSubject').value = 'P01';
 });
 
@@ -975,5 +976,6 @@ fitCanvas();
 render();
 updateHud();
 </script>
+<script src="bots.js"></script>
 </body>
 </html>
