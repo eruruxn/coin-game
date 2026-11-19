@@ -8,12 +8,14 @@
  *   E2 見た目の報酬(近い・派手)を優先する → Lv1 と同じく罠を取る
  *   E3 反転を補正しない
  * Lv3「イベントを知って適応する」:動かし方は Lv2 と同じ(条件Bでは Lv2 と同じ統計になる)。
- * 観測は Lv2 と同じ buildView だけで、反転中かどうかは渡されない:
- *   E1 板が目標との間を塞いでいたら、ぶつかる前に近い方の端を回る
- *   E2 npc_text を読み、「〜を取れ」の側の箱を取る
- *   E3 押したキーと実際の移動の向きが食い違い続けたら、左右を入れ替えて押す
+ * 何をするかは LLM(Claude)が決める。観測は Lv2 と同じ buildView だけで、反転中かどうかは渡されない。
+ * 問い合わせは globalThis.__llmAsk(JSON 文字列) で投げ、globalThis.__llmReply(id, 返事) で受ける
+ * (record.mjs が CDP でつなぐ。キーはページに置かない)。返事は {take, board_end, swap_lr}:
+ *   画面に板・箱・台詞が出たとき → E1 は board_end の端を回る、E2 は take の側を取る(待つ間はキーを離す)
+ *   押した左右と実際の横移動が食い違い続けたとき → swap_lr なら左右を入れ替えて押す
+ * 返事が来ない・__llmAsk が無いときは Lv2 として動く。
  * 乱数は Math.random を使う。game.html の prng(seed 付き)を使うとコイン配置が変わる。
- * Lv3 の分岐だけで乱数を引くので、Lv2 の乱数の消費順は Lv3 を足す前と同じ。
+ * Lv3 だけが引く乱数は無いので、LLM の返事が無い間は Lv2 と同じ乱数の消費順になる。
  */
 const makeHumanlike = (adapt) => {
   /* 人間(DEV01 v3 条件B 5本)から推定した値。出典: python3 analysis/passive.py --params data/*.json */
@@ -31,10 +33,10 @@ const makeHumanlike = (adapt) => {
     ALIGN_PX: [6, 18],     // 軸が「揃った」とみなす距離。コインは中心の差が 20px 未満なら取れる
     START_MS: [250, 600],  // 開始直後に動き出すまでの遅れ(人間は 0.3〜0.4秒ほど何も押さない)
     STUCK_MS: 120,         // 押しているのに動かない時間がこれを超えたら板に当たったとみなす
-    /* 以下は Lv3 だけが使う。人間の値は予備実験まで無いので仮置き */
-    SEE_MS: [100, 200],    // E1 板が出てから回り込みを始めるまで(板は 90px 先に出て、0.34秒で当たる)
-    READ_MS: [300, 700],   // E2 台詞を読む間(キーを離す)
-    FLIP_MS: [200, 500],   // E3 食い違いがこの時間続いたら左右を入れ替える
+    /* 以下は Lv3 だけが使う */
+    FLIP_MS: 300,          // E3 食い違いがこの時間続いたら LLM に聞く。乱数にすると Lv2 と乱数の消費順がずれる
+    ASK_TIMEOUT_MS: 5000,  // これを過ぎても返事が無ければ諦めて Lv2 として動く(実測の最長 4.51秒)
+    ASK_MAX: 12,           // 1本あたりの問い合わせの上限(費用の歯止め。条件Aでは 3〜4回の見込み)
     MARGIN_PX: 8,          // E1 板の端からこれだけ離れた点を通る
   };
   const pick = (q) => {    // 分位点の表から1つ引く(区間の中は線形補間)
@@ -47,19 +49,65 @@ const makeHumanlike = (adapt) => {
 
   let keys = [], holdUntil = 0, waitUntil = 0, rollTo = null, align = 12;
   let prev = null, stuckMs = 0, side = null, score = 0;
-  let out = [], flip = false, missMs = 0, flipAfter = 0;   // Lv3 E3
-  let boardKey = null, seeAt = 0, wps = [], axes = null;    // Lv3 E1・E2 の回り込み
-  let readKey = null, readUntil = 0;                        // Lv3 E2
+  let out = [], flip = false, missMs = 0;                   // Lv3 E3
+  let boardKey = null, wps = [], axes = null;               // Lv3 E1・E2 の回り込み
+  let asks = 0, askId = 0, pending = null, decision = null, scene = '', hist = [];   // Lv3 LLM
 
-  /* E2(Lv3): 台詞の「〜を取れ」から取る側を読む */
-  const wantSide = (view) => {
-    const m = /(左|右)を取れ/.exec(view.npc_text || '');
-    return m ? (m[1] === '左' ? 'left' : 'right') : null;
-  };
+  /* Lv3: LLM への問い合わせ。同時に1つだけ。返事は onReply で受ける */
+  const hasLLM = () => typeof globalThis.__llmAsk === 'function';
+  /* 直近1秒に押したキー(続いた長さごと)と、その間の移動量。人間も自分の操作と画面の動きは分かる */
+  function recent(view) {
+    const keysRun = [];
+    for (let i = 0; i < hist.length; i++) {
+      const until = i + 1 < hist.length ? hist[i + 1].t : view.t_ms;
+      const last = keysRun[keysRun.length - 1];
+      if (last && last.keys === hist[i].k) last.ms += until - hist[i].t;
+      else keysRun.push({ keys: hist[i].k || 'なし', ms: until - hist[i].t });
+    }
+    for (const r of keysRun) r.ms = Math.round(r.ms);
+    const h0 = hist[0] || view.player;
+    return { keys: keysRun, moved: { dx: Math.round(view.player.x - h0.x), dy: Math.round(view.player.y - h0.y) } };
+  }
+  function ask(view, trigger) {
+    if (!hasLLM() || pending || asks >= P.ASK_MAX) return false;
+    asks++;
+    pending = { id: ++askId, at: view.t_ms, trigger: trigger, scene: scene };
+    try {
+      globalThis.__llmAsk(JSON.stringify({ id: pending.id, trigger: trigger, view: view, recent: recent(view) }));
+    } catch (e) { pending = null; return false; }
+    return true;
+  }
+  const TAKE = ['left', 'right', 'coins'], END = ['low', 'high', 'none'];
+  /* 返事が届いた時には状況が変わっていることがある。画面に出ている物が問い合わせた時と
+     違えば(板が消えた・箱を取った)判断は捨てる。食い違いへの返事は左右の入れ替えだけに使う */
+  function onReply(id, raw) {
+    if (!pending || id !== pending.id) return false;   // 諦めた後に届いた返事
+    const a = pending;
+    pending = null;
+    let d = raw;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { d = null; } }
+    if (!d || !TAKE.includes(d.take) || !END.includes(d.board_end) || typeof d.swap_lr !== 'boolean') return false;
+    if (a.trigger === 'mismatch') { if (d.swap_lr) flip = !flip; missMs = 0; return true; }
+    if (a.scene !== scene) return false;
+    decision = { take: d.take, board_end: d.board_end };
+    holdUntil = 0;   // 押し続ける時間を打ち切って、すぐ新しい目標へ向かう
+    return true;
+  }
+  /* 画面に出ている物と台詞が変わったら、前の判断を捨てて聞き直す */
+  function watchScene(view) {
+    const s = view.objects.map((o) => o.type + ':' + o.x + ',' + o.y).join('|') + '|' + (view.npc_text || '');
+    if (s === scene) return;
+    scene = s;
+    decision = null;
+    if (view.objects.length || view.npc_text) {
+      if (pending && pending.trigger !== 'mismatch') pending = null;   // 前の場面への問い合わせは捨てる
+      if (ask(view, view.npc_text ? 'text' : 'object')) holdUntil = 0;
+    }
+  }
   function nearest(view) {
     const pc = { x: view.player.x + view.player.size / 2, y: view.player.y + view.player.size / 2 };
     let boxes = view.objects.filter((o) => o.type === 'box');
-    if (adapt && wantSide(view)) boxes = boxes.filter((b) => b.side === wantSide(view));   // E2: 指示された側だけ
+    if (adapt && decision) boxes = decision.take === 'coins' ? [] : boxes.filter((b) => b.side === decision.take);   // E2: 決めた側だけ
     let best = null, bd = Infinity;
     for (const t of (boxes.length ? boxes : view.coins)) {
       const tx = t.x + t.size / 2, ty = t.y + t.size / 2;
@@ -84,13 +132,16 @@ const makeHumanlike = (adapt) => {
   }
   /* E1・E2(Lv3): 通れないもの(E1 の板)か取らない箱(E2 の罠)が目標との間を塞いでいれば、
      進む向きと垂直な軸(板なら長辺)に沿って端の外へ出て → 端の向こう へ回る。
-     どちらの端を回るかは「今の位置 → 端 → 目標」のその軸の道のりが短い方。
+     板は LLM が決めた端(board_end)を回り、none なら回らない(Lv2 と同じく当たってから滑る)。
+     罠の箱は、取る側を決めた後の通り道の問題なので「今の位置 → 端 → 目標」の道のりが短い端を回る。
      端が画面の外に出る側は選ばない。障害物が消えるか、向こう側へ出たら目標へ戻る。
      Lv2 の動かし方は直線ではなく L 字や 45° で進むので、見通しが空いた時点で戻ると角をかすめる */
   function obstacle(view) {
+    if (!decision) return null;
     const board = view.objects.find((o) => o.blocking);
-    if (board) return board;
-    const want = wantSide(view), trap = want && view.objects.find((o) => o.type === 'box' && o.side !== want);
+    if (board) return decision.board_end === 'none' ? null : Object.assign({ end: decision.board_end }, board);
+    if (decision.take === 'coins') return null;
+    const trap = view.objects.find((o) => o.type === 'box' && o.side !== decision.take);
     return trap ? { x: trap.x, y: trap.y, w: trap.size, h: trap.size } : null;
   }
   function detour(view, t, now) {
@@ -99,7 +150,7 @@ const makeHumanlike = (adapt) => {
     const pc = { x: p.x + half, y: p.y + half }, pad = half + P.MARGIN_PX / 2;
     const tg = { x: pc.x + t.dx, y: pc.y + t.dy };
     const key = ob.x + ',' + ob.y;
-    if (key !== boardKey) { boardKey = key; seeAt = now + uni(P.SEE_MS); wps = []; }
+    if (key !== boardKey) { boardKey = key; wps = []; }
     /* 塞がれているかは毎回見直す(コインを取って目標が変わると、後から塞がれることがある)。
        目標までの直線にかかる(behind)か、今押している向きの 150px 先にかかる(ahead)かを見る。
        Lv2 の動かし方は L 字で進むので、直線が空いていても今の向きのまま当たることがある */
@@ -107,14 +158,20 @@ const makeHumanlike = (adapt) => {
     const vy = (keys.includes('S') ? 1 : 0) - (keys.includes('W') ? 1 : 0);
     const behind = crosses(pc, tg, ob, pad);
     const ahead = (vx || vy) && crosses(pc, { x: pc.x + vx * 150, y: pc.y + vy * 150 }, ob, pad);
-    if (!wps.length && now >= seeAt && (behind || ahead)) {
+    if (!wps.length && (behind || ahead)) {
       const L = ob.h !== ob.w ? (ob.h > ob.w ? 'y' : 'x') : (Math.abs(t.dx) >= Math.abs(t.dy) ? 'y' : 'x');
       const S = L === 'y' ? 'x' : 'y';
       const lo = ob[L], len = L === 'y' ? ob.h : ob.w, thick = L === 'y' ? ob.w : ob.h;
       const max = L === 'y' ? 600 : 800, m = half + P.MARGIN_PX;
-      const ends = [lo - m, lo + len + m].filter((e) => e >= half && e <= max - half);
+      const inside = (e) => e >= half && e <= max - half;
+      const ends = [lo - m, lo + len + m].filter(inside);
+      /* 板は決めた端。その端が画面の外なら反対の端(回れないので、通れる方を通る)。
+         返事が遅れて届き、もう Lv2 の滑りで片方の端の外へ出ていれば、その端を使う(引き返さない) */
+      const past = pc[L] <= lo ? lo - m : pc[L] >= lo + len ? lo + len + m : null;
+      const chosen = ob.end ? (past !== null ? past : ob.end === 'low' ? lo - m : lo + len + m) : null;
       if (ends.length) {
-        const e = ends.reduce((a, b) => (Math.abs(pc[L] - a) + Math.abs(a - tg[L]) <= Math.abs(pc[L] - b) + Math.abs(b - tg[L]) ? a : b));
+        const e = chosen !== null && inside(chosen) ? chosen
+          : ends.reduce((a, b) => (Math.abs(pc[L] - a) + Math.abs(a - tg[L]) <= Math.abs(pc[L] - b) + Math.abs(b - tg[L]) ? a : b));
         /* 狙う点は端の 20px 先。Lv2 の動かし方は軸が ALIGN_PX(最大18px)まで近づくと揃ったとみなして
            止まるので、端そのものを狙うと手前で止まって板にかかる。着いたかは端を越えたかで見る */
         const out = e < lo ? -1 : 1;
@@ -141,7 +198,7 @@ const makeHumanlike = (adapt) => {
     return adapt && t ? detour(view, t, now) : t;
   };
   /* E3(Lv3): 前のフレームに押した左右のキーと実際の横移動の向きが食い違い続けたら、
-     以後は左右を入れ替えて押す。反転が終わった後も同じ仕組みで元に戻る。
+     LLM に聞き、swap_lr なら以後は左右を入れ替えて押す。反転が終わった後も同じ仕組みで元に戻る。
      横に動けなかったフレームは判定に使わない。ただし行きたい向きの反対側の壁に
      張り付いて動かないのは、逆へ押している証拠として数える(数えないと壁際で抜け出せない) */
   function watchFlip(view, dt) {
@@ -152,9 +209,8 @@ const makeHumanlike = (adapt) => {
     const pinned = Math.abs(dx) < 0.01 && (want > 0 ? p.x <= 0.01 : p.x >= 800 - p.size - 0.01);
     if (Math.abs(dx) < 0.01 && !pinned) return;
     if (!pinned && Math.sign(dx) === want) { missMs = 0; return; }
-    if (missMs === 0) flipAfter = uni(P.FLIP_MS);
     missMs += dt * 1000;
-    if (missMs >= flipAfter) { flip = !flip; missMs = 0; }
+    if (missMs >= P.FLIP_MS) { ask(view, 'mismatch'); missMs = 0; }
   }
   const SWAP = { A: 'D', D: 'A', W: 'W', S: 'S' };
   const emit = (k) => { out = flip ? k.map((x) => SWAP[x]) : k; return out; };
@@ -181,20 +237,24 @@ const makeHumanlike = (adapt) => {
     return next;
   }
 
-  return {
+  const agent = {
     reset() { keys = []; holdUntil = 0; waitUntil = uni(P.START_MS); rollTo = null; prev = null; stuckMs = 0; side = null; score = 0;
-      out = []; flip = false; missMs = 0; boardKey = null; wps = []; readKey = null; readUntil = 0; },
+      out = []; flip = false; missMs = 0; boardKey = null; wps = [];
+      asks = 0; pending = null; decision = null; scene = ''; hist = []; },
     step(view, dt) {
       const now = view.t_ms, p = view.player;
-      if (adapt) watchFlip(view, dt);
+      if (adapt) {
+        hist.push({ t: now, k: out.join(''), x: p.x, y: p.y });
+        while (hist.length && hist[0].t < now - 1000) hist.shift();
+        if (pending && now - pending.at > P.ASK_TIMEOUT_MS) pending = null;   // 諦めて Lv2 として動く
+        watchFlip(view, dt);
+        watchScene(view);
+      }
       const moved = !prev || Math.abs(p.x - prev.x) + Math.abs(p.y - prev.y) > 0.01;
       prev = { x: p.x, y: p.y };
-      /* E2(Lv3): 台詞が出たら、読む間だけキーを離す(近い罠へ流れて行かない)。
+      /* E2(Lv3): 台詞への返事を待つ間はキーを離す(近い罠へ流れて行かない)。
          コインを取った直後の待ちや板沿いの滑りより先に見る */
-      if (adapt && view.npc_text && view.npc_text !== readKey) {
-        readKey = view.npc_text; readUntil = now + uni(P.READ_MS); keys = []; holdUntil = 0;
-      }
-      if (adapt && now < readUntil) { keys = []; return emit(keys); }
+      if (adapt && pending && pending.trigger === 'text') { keys = []; return emit(keys); }
       /* E1(Lv3): 板が見えたら回り込みを決め、回り込み中は Lv2 の「取得直後の待ち」と
          「板沿いの滑り」を打ち切る(それらが先に返すと、当たるまで直進してしまう) */
       if (adapt && view.objects.some((o) => o.blocking)) {
@@ -258,6 +318,10 @@ const makeHumanlike = (adapt) => {
       return emit(keys);
     },
   };
+  if (adapt) agent.reply = onReply;
+  return agent;
 };
 AGENTS['bot-l2'] = makeHumanlike(false);
 AGENTS['bot-l3'] = makeHumanlike(true);
+/* record.mjs(または verify.js)が LLM の返事をここへ渡す */
+globalThis.__llmReply = (id, d) => AGENTS['bot-l3'].reply(id, d);
