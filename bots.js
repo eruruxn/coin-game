@@ -37,6 +37,7 @@ const makeHumanlike = (adapt) => {
     FLIP_MS: 300,          // E3 食い違いがこの時間続いたら LLM に聞く。乱数にすると Lv2 と乱数の消費順がずれる
     ASK_TIMEOUT_MS: 5000,  // これを過ぎても返事が無ければ諦めて Lv2 として動く(実測の最長 4.51秒)
     ASK_MAX: 12,           // 1本あたりの問い合わせの上限(費用の歯止め。条件Aでは 3〜4回の見込み)
+    MISMATCH_MAX: 8,       // うち食い違いに使える回数。残りは板・箱・台詞の場面のために空けておく
     MARGIN_PX: 8,          // E1 板の端からこれだけ離れた点を通る
   };
   const pick = (q) => {    // 分位点の表から1つ引く(区間の中は線形補間)
@@ -51,18 +52,20 @@ const makeHumanlike = (adapt) => {
   let prev = null, stuckMs = 0, side = null, score = 0;
   let out = [], flip = false, missMs = 0;                   // Lv3 E3
   let boardKey = null, wps = [], axes = null;               // Lv3 E1・E2 の回り込み
-  let asks = 0, askId = 0, pending = null, decision = null, scene = '', hist = [];   // Lv3 LLM
+  let asks = 0, mismatchAsks = 0, askId = 0, pending = null, decision = null, scene = '', hist = [];   // Lv3 LLM
 
   /* Lv3: LLM への問い合わせ。同時に1つだけ。返事は onReply で受ける */
   const hasLLM = () => typeof globalThis.__llmAsk === 'function';
-  /* 直近1秒に押したキー(続いた長さごと)と、その間の移動量。人間も自分の操作と画面の動きは分かる */
+  /* 直近1秒に押したキーと行きたかった向きのキー(続いた長さごと)、その間の移動量。
+     人間も自分の操作・意図と画面の動きは分かる。左右を入れ替えて押している間は keys と want が違う */
   function recent(view) {
     const keysRun = [];
     for (let i = 0; i < hist.length; i++) {
       const until = i + 1 < hist.length ? hist[i + 1].t : view.t_ms;
       const last = keysRun[keysRun.length - 1];
-      if (last && last.keys === hist[i].k) last.ms += until - hist[i].t;
-      else keysRun.push({ keys: hist[i].k || 'なし', ms: until - hist[i].t });
+      const k = hist[i].k || 'なし', w = hist[i].w || 'なし';
+      if (last && last.keys === k && last.want === w) last.ms += until - hist[i].t;
+      else keysRun.push({ keys: k, want: w, ms: until - hist[i].t });
     }
     for (const r of keysRun) r.ms = Math.round(r.ms);
     const h0 = hist[0] || view.player;
@@ -70,7 +73,9 @@ const makeHumanlike = (adapt) => {
   }
   function ask(view, trigger) {
     if (!hasLLM() || pending || asks >= P.ASK_MAX) return false;
+    if (trigger === 'mismatch' && mismatchAsks >= P.MISMATCH_MAX) return false;
     asks++;
+    if (trigger === 'mismatch') mismatchAsks++;
     pending = { id: ++askId, at: view.t_ms, trigger: trigger, scene: scene };
     try {
       globalThis.__llmAsk(JSON.stringify({ id: pending.id, trigger: trigger, view: view, recent: recent(view) }));
@@ -100,7 +105,9 @@ const makeHumanlike = (adapt) => {
     scene = s;
     decision = null;
     if (view.objects.length || view.npc_text) {
-      if (pending && pending.trigger !== 'mismatch') pending = null;   // 前の場面への問い合わせは捨てる
+      /* 返事待ちの問い合わせがあっても、場面の問い合わせを優先する(待っていると聞き損ねる)。
+         捨てた問い合わせの返事は id が違うので、届いても使わない */
+      pending = null;
       if (ask(view, view.npc_text ? 'text' : 'object')) holdUntil = 0;
     }
   }
@@ -163,28 +170,28 @@ const makeHumanlike = (adapt) => {
       const S = L === 'y' ? 'x' : 'y';
       const lo = ob[L], len = L === 'y' ? ob.h : ob.w, thick = L === 'y' ? ob.w : ob.h;
       const max = L === 'y' ? 600 : 800, m = half + P.MARGIN_PX;
-      const inside = (e) => e >= half && e <= max - half;
-      const ends = [lo - m, lo + len + m].filter(inside);
-      /* 板は決めた端。その端が画面の外なら反対の端(回れないので、通れる方を通る)。
-         返事が遅れて届き、もう Lv2 の滑りで片方の端の外へ出ていれば、その端を使う(引き返さない) */
-      const past = pc[L] <= lo ? lo - m : pc[L] >= lo + len ? lo + len + m : null;
-      const chosen = ob.end ? (past !== null ? past : ob.end === 'low' ? lo - m : lo + len + m) : null;
-      if (ends.length) {
-        const e = chosen !== null && inside(chosen) ? chosen
-          : ends.reduce((a, b) => (Math.abs(pc[L] - a) + Math.abs(a - tg[L]) <= Math.abs(pc[L] - b) + Math.abs(b - tg[L]) ? a : b));
-        /* 狙う点は端の 20px 先。Lv2 の動かし方は軸が ALIGN_PX(最大18px)まで近づくと揃ったとみなして
-           止まるので、端そのものを狙うと手前で止まって板にかかる。着いたかは端を越えたかで見る */
-        const out = e < lo ? -1 : 1;
-        if (behind) {
-          const far = tg[S] > ob[S] ? ob[S] + thick + m : ob[S] - m, fwd = far > ob[S] ? 1 : -1;
-          axes = { L: L, S: S, out: out, fwd: fwd, e: e, far: far };
-          wps = [{ [L]: e + out * 20 }, { [L]: e + out * 20, [S]: far + fwd * 20 }];   // 1点目は回り込む軸だけ
-        } else {   // 目標は手前側にある。端の外へ出るだけでよい
-          axes = { L: L, S: S, out: out, e: e, far: null };
-          wps = [{ [L]: e + out * 20 }];
-        }
-        holdUntil = 0;   // 押し続ける時間を打ち切って、すぐ向きを変える
+    const inside = (e) => e >= half && e <= max - half;
+    const ends = [lo - m, lo + len + m].filter(inside);
+    /* 板は決めた端。その端が画面の外なら反対の端(回れないので、通れる方を通る)。
+       返事が遅れて届き、もう Lv2 の滑りで片方の端の外へ出ていれば、その端を使う(引き返さない) */
+    const past = pc[L] <= lo ? lo - m : pc[L] >= lo + len ? lo + len + m : null;
+    const chosen = ob.end ? (past !== null ? past : ob.end === 'low' ? lo - m : lo + len + m) : null;
+    if (ends.length) {
+      const e = chosen !== null && inside(chosen) ? chosen
+        : ends.reduce((a, b) => (Math.abs(pc[L] - a) + Math.abs(a - tg[L]) <= Math.abs(pc[L] - b) + Math.abs(b - tg[L]) ? a : b));
+      /* 狙う点は端の 20px 先。Lv2 の動かし方は軸が ALIGN_PX(最大18px)まで近づくと揃ったとみなして
+         止まるので、端そのものを狙うと手前で止まって板にかかる。着いたかは端を越えたかで見る */
+      const out = e < lo ? -1 : 1;
+      if (behind) {
+        const far = tg[S] > ob[S] ? ob[S] + thick + m : ob[S] - m, fwd = far > ob[S] ? 1 : -1;
+        axes = { L: L, S: S, out: out, fwd: fwd, e: e, far: far };
+        wps = [{ [L]: e + out * 20 }, { [L]: e + out * 20, [S]: far + fwd * 20 }];   // 1点目は回り込む軸だけ
+      } else {   // 目標は手前側にある。端の外へ出るだけでよい
+        axes = { L: L, S: S, out: out, e: e, far: null };
+        wps = [{ [L]: e + out * 20 }];
       }
+      holdUntil = 0;   // 押し続ける時間を打ち切って、すぐ向きを変える
+    }
     }
     if (!wps.length) return t;
     const { L, S, out, fwd, e, far } = axes;
@@ -240,11 +247,11 @@ const makeHumanlike = (adapt) => {
   const agent = {
     reset() { keys = []; holdUntil = 0; waitUntil = uni(P.START_MS); rollTo = null; prev = null; stuckMs = 0; side = null; score = 0;
       out = []; flip = false; missMs = 0; boardKey = null; wps = [];
-      asks = 0; pending = null; decision = null; scene = ''; hist = []; },
+      asks = 0; mismatchAsks = 0; pending = null; decision = null; scene = ''; hist = []; },
     step(view, dt) {
       const now = view.t_ms, p = view.player;
       if (adapt) {
-        hist.push({ t: now, k: out.join(''), x: p.x, y: p.y });
+        hist.push({ t: now, k: out.join(''), w: keys.join(''), x: p.x, y: p.y });   // 前のフレームに押したキーと、入れ替える前のキー
         while (hist.length && hist[0].t < now - 1000) hist.shift();
         if (pending && now - pending.at > P.ASK_TIMEOUT_MS) pending = null;   // 諦めて Lv2 として動く
         watchFlip(view, dt);
