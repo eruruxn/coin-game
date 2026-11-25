@@ -8,9 +8,11 @@
  *   E2 見た目の報酬(近い・派手)を優先する → Lv1 と同じく罠を取る
  *   E3 反転を補正しない
  * Lv3「イベントを知って適応する」:動かし方は Lv2 と同じ(条件Bでは Lv2 と同じ統計になる)。
- * 何をするかは LLM(Claude)が決める。観測は Lv2 と同じ buildView だけで、反転中かどうかは渡されない。
- * 問い合わせは globalThis.__llmAsk(JSON 文字列) で投げ、globalThis.__llmReply(id, 返事) で受ける
- * (record.mjs が CDP でつなぐ。キーはページに置かない)。返事は {take, board_end, swap_lr}:
+ * 何をするかは LLM(Claude)が決める。Lv3 はページの外で動く:record.mjs が画面の映像を受け取り、
+ * vision.mjs が画素から view を作り、ここの makeHumanlike(true) が決めたキーを本物のキー入力として送る。
+ * ページの AGENTS['bot-l3'] は押されているキーを返すだけ(ログの actor_type を bot にするため)。
+ * 問い合わせは globalThis.__llmAsk(JSON 文字列) で投げ、返事は agent.reply(id, 返事) で受ける。
+ * 返事は {take, board_end, swap_lr}:
  *   画面に板・箱・台詞が出たとき → E1 は board_end の端を回る、E2 は take の側を取る(待つ間はキーを離す)
  *   押した左右と実際の横移動が食い違い続けたとき → swap_lr なら左右を入れ替えて押す
  * 返事が来ない・__llmAsk が無いときは Lv2 として動く。
@@ -52,7 +54,7 @@ const makeHumanlike = (adapt) => {
   let prev = null, stuckMs = 0, side = null, score = 0;
   let out = [], flip = false, missMs = 0;                   // Lv3 E3
   let boardKey = null, wps = [], axes = null;               // Lv3 E1・E2 の回り込み
-  let asks = 0, mismatchAsks = 0, askId = 0, pending = null, decision = null, scene = '', hist = [];   // Lv3 LLM
+  let asks = 0, mismatchAsks = 0, askId = 0, pending = null, orphan = null, decision = null, scene = '', hist = [];   // Lv3 LLM
 
   /* Lv3: LLM への問い合わせ。同時に1つだけ。返事は onReply で受ける */
   const hasLLM = () => typeof globalThis.__llmAsk === 'function';
@@ -73,7 +75,7 @@ const makeHumanlike = (adapt) => {
   }
   function ask(view, trigger) {
     if (!hasLLM() || pending || asks >= P.ASK_MAX) return false;
-    if (trigger === 'mismatch' && mismatchAsks >= P.MISMATCH_MAX) return false;
+    if (trigger === 'mismatch' && (mismatchAsks >= P.MISMATCH_MAX || orphan)) return false;   // 返事待ちの食い違いがあれば重ねて聞かない
     asks++;
     if (trigger === 'mismatch') mismatchAsks++;
     pending = { id: ++askId, at: view.t_ms, trigger: trigger, scene: scene };
@@ -86,9 +88,9 @@ const makeHumanlike = (adapt) => {
   /* 返事が届いた時には状況が変わっていることがある。画面に出ている物が問い合わせた時と
      違えば(板が消えた・箱を取った)判断は捨てる。食い違いへの返事は左右の入れ替えだけに使う */
   function onReply(id, raw) {
-    if (!pending || id !== pending.id) return false;   // 諦めた後に届いた返事
-    const a = pending;
-    pending = null;
+    const a = pending && id === pending.id ? pending : orphan && id === orphan.id ? orphan : null;
+    if (!a) return false;   // 諦めた後に届いた返事
+    if (a === pending) pending = null; else orphan = null;
     let d = raw;
     if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { d = null; } }
     if (!d || !TAKE.includes(d.take) || !END.includes(d.board_end) || typeof d.swap_lr !== 'boolean') return false;
@@ -106,7 +108,9 @@ const makeHumanlike = (adapt) => {
     decision = null;
     if (view.objects.length || view.npc_text) {
       /* 返事待ちの問い合わせがあっても、場面の問い合わせを優先する(待っていると聞き損ねる)。
-         捨てた問い合わせの返事は id が違うので、届いても使わない */
+         食い違いの問い合わせだけは orphan に残し、返事が届けば左右の入れ替えに使う
+         (捨てると、入れ替えたまま戻せず E2 で罠を取った。研究ノート 11/26) */
+      if (pending && pending.trigger === 'mismatch') orphan = pending;
       pending = null;
       if (ask(view, view.npc_text ? 'text' : 'object')) holdUntil = 0;
     }
@@ -247,13 +251,14 @@ const makeHumanlike = (adapt) => {
   const agent = {
     reset() { keys = []; holdUntil = 0; waitUntil = uni(P.START_MS); rollTo = null; prev = null; stuckMs = 0; side = null; score = 0;
       out = []; flip = false; missMs = 0; boardKey = null; wps = [];
-      asks = 0; mismatchAsks = 0; pending = null; decision = null; scene = ''; hist = []; },
+      asks = 0; mismatchAsks = 0; pending = null; orphan = null; decision = null; scene = ''; hist = []; },
     step(view, dt) {
       const now = view.t_ms, p = view.player;
       if (adapt) {
         hist.push({ t: now, k: out.join(''), w: keys.join(''), x: p.x, y: p.y });   // 前のフレームに押したキーと、入れ替える前のキー
         while (hist.length && hist[0].t < now - 1000) hist.shift();
         if (pending && now - pending.at > P.ASK_TIMEOUT_MS) pending = null;   // 諦めて Lv2 として動く
+        if (orphan && now - orphan.at > P.ASK_TIMEOUT_MS) orphan = null;
         watchFlip(view, dt);
         watchScene(view);
       }
@@ -329,6 +334,5 @@ const makeHumanlike = (adapt) => {
   return agent;
 };
 AGENTS['bot-l2'] = makeHumanlike(false);
-AGENTS['bot-l3'] = makeHumanlike(true);
-/* record.mjs(または verify.js)が LLM の返事をここへ渡す */
-globalThis.__llmReply = (id, d) => AGENTS['bot-l3'].reply(id, d);
+/* Lv3 の判断は record.mjs がページの外で makeHumanlike(true) を動かして行い、キーを CDP で送る */
+AGENTS['bot-l3'] = { reset() {}, step() { return KEY_ORDER.filter((k) => keysDown.has(k)); } };
