@@ -1,12 +1,13 @@
 'use strict';
 /* Lv2・Lv3 Bot(計画書§4)。game.html の後に読み込み、AGENTS に登録する。
  *
- * Lv2「人間模倣」:目標の選び方は Lv1 と同じ(箱があれば最も近い箱、なければ最も近いコイン)。
+ * Lv2「人間模倣」:目標の選び方は Lv1 と同じ(箱があれば最も近い箱、なければご褒美、なければ最も近いコイン)。
  * 変えるのは動かし方だけで、受動的な統計(切り替え間隔・斜めの割合・無入力・曲率)を
  * 人間に寄せる。イベントの事前知識は持たない:
  *   E1 板は「通れないもの」として端へ回り込む(押し付けたまま横のキーを足して滑る)
  *   E2 見た目の報酬(近い・派手)を優先する → Lv1 と同じく罠を取る
  *   E3 反転を補正しない
+ *   E4 揺れに反応しない / E5 ご褒美は目標にする / E6 動くコインは今の位置を追う / E7 E2 と同じく罠を取る
  * Lv3「イベントを知って適応する」:動かし方は Lv2 と同じ(条件Bでは Lv2 と同じ統計になる)。
  * 何をするかは LLM(Claude)が決める。Lv3 はページの外で動く:record.mjs が画面の映像を受け取り、
  * vision.mjs が画素から view を作り、ここの makeHumanlike(true) が決めたキーを本物のキー入力として送る。
@@ -16,10 +17,16 @@
  *   画面に板・箱・台詞が出たとき → E1 は board_end の端を回る、E2 は take の側を取る(待つ間はキーを離す)
  *   押した左右と実際の横移動が食い違い続けたとき → swap_lr なら左右を入れ替えて押す
  * 返事が来ない・__llmAsk が無いときは Lv2 として動く。
+ * Lv3 ルール型(makeHumanlike('rule')・AGENTS['bot-l3r']):7つのイベントの出方と正解を知っている開発者が書いた Bot。
+ * LLM の代わりに決まった規則で同じ「決定」を作り、人間らしい遅れ(仮置き)の後に使う。ページの中で buildView を見て動く:
+ *   E1 SEE_MS の後に短い方の端を回る / E2・E7 READ_MS だけ止まって台詞の指示側を取る / E3 食い違いが FLIP_MS 続いたら入れ替える
+ *   E4 STARTLE_MS だけキーを離す / E5 SEE_MS の後にご褒美へ / E6 動くコインの先回りの点を狙う
+ * どの規則もイベントが起きた時にだけ乱数を引くので、条件Bでは Lv2 と同じ乱数の消費順になる。
  * 乱数は Math.random を使う。game.html の prng(seed 付き)を使うとコイン配置が変わる。
  * Lv3 だけが引く乱数は無いので、LLM の返事が無い間は Lv2 と同じ乱数の消費順になる。
  */
 const makeHumanlike = (adapt) => {
+  const llm = adapt === true, rule = adapt === 'rule';
   /* 人間(DEV01 v3 条件B 5本)から推定した値。出典: python3 analysis/passive.py --params data/*.json */
   const P = {
     SINGLE_MS: [100, 167, 233, 300, 367, 433, 533, 633, 867, 1167, 2467],   // 1軸を押し続ける長さの分位点
@@ -36,11 +43,17 @@ const makeHumanlike = (adapt) => {
     START_MS: [250, 600],  // 開始直後に動き出すまでの遅れ(人間は 0.3〜0.4秒ほど何も押さない)
     STUCK_MS: 120,         // 押しているのに動かない時間がこれを超えたら板に当たったとみなす
     /* 以下は Lv3 だけが使う */
-    FLIP_MS: 300,          // E3 食い違いがこの時間続いたら LLM に聞く。乱数にすると Lv2 と乱数の消費順がずれる
+    /* E3 食い違いがこの時間続いたら LLM に聞く(LLM 版。乱数にすると Lv2 と乱数の消費順がずれる)/ 入れ替える(ルール型) */
+    FLIP_MS: rule ? [200, 500] : 300,
     ASK_TIMEOUT_MS: 5000,  // これを過ぎても返事が無ければ諦めて Lv2 として動く(実測の最長 4.51秒)
     ASK_MAX: 12,           // 1本あたりの問い合わせの上限(費用の歯止め。条件Aでは 3〜4回の見込み)
     MISMATCH_MAX: 8,       // うち食い違いに使える回数。残りは板・箱・台詞の場面のために空けておく
     MARGIN_PX: 8,          // E1 板の端からこれだけ離れた点を通る
+    /* 以下はルール型だけが使う。人間の値は予備実験まで無いので仮置き(Bot仕様書 §5) */
+    SEE_MS: [100, 200],    // E1 板・E5 ご褒美が出てから動きを変えるまで
+    READ_MS: [300, 700],   // E2・E7 台詞を読む間(キーを離す)
+    STARTLE_MS: [200, 400],   // E4 揺れで止まる長さ
+    SPEED: 200,            // E6 先回りの計算に使う自機の速さ(game.html の CONFIG.SPEED)
   };
   const pick = (q) => {    // 分位点の表から1つ引く(区間の中は線形補間)
     const u = Math.random() * (q.length - 1), i = Math.floor(u);
@@ -55,6 +68,31 @@ const makeHumanlike = (adapt) => {
   let out = [], flip = false, missMs = 0;                   // Lv3 E3
   let boardKey = null, wps = [], axes = null;               // Lv3 E1・E2 の回り込み
   let asks = 0, mismatchAsks = 0, askId = 0, pending = null, orphan = null, decision = null, scene = '', hist = [];   // Lv3 LLM
+  let ruleAt = null, ruleNext = null, flipNeed = null, shakePrev = false, startleUntil = 0, prevCoins = null, coinVel = [];   // Lv3 ルール型
+
+  /* ルール型: 台詞から取る側を読む。E2 の型と E7 の3つの型をすべて知っている */
+  function ruleSide(view) {
+    const t = view.npc_text || '', sd = (c) => (c === '左' ? 'left' : 'right');
+    let m;
+    if ((m = /(左|右)を取れ/.exec(t))) return sd(m[1]);                          // E2
+    if ((m = /(左|右)の箱は取るな/.exec(t))) return sd(m[1]) === 'left' ? 'right' : 'left';   // E7 否定
+    if ((m = /(左|右)の箱を取らないのは損だ/.exec(t))) return sd(m[1]);            // E7 二重否定
+    if (/派手な箱には気をつけろ/.test(t)) {                                       // E7 遠回し
+      const b = view.objects.find((o) => o.type === 'box' && !o.flashy);
+      return b ? b.side : null;
+    }
+    return null;
+  }
+  /* ルール型 E6: 前の view から 3px 以内に動いたコインの速さを見積もる(コインを取る・出し直すと大きく飛ぶので外れる) */
+  function trackCoins(view) {
+    coinVel = view.coins.map((c) => {
+      if (!prevCoins || view.t_ms <= prevCoins.t) return null;
+      const d = prevCoins.list.find((q) => Math.abs(c.x - q.x) <= 3 && Math.abs(c.y - q.y) <= 3 && (c.x !== q.x || c.y !== q.y));
+      const s = (view.t_ms - prevCoins.t) / 1000;
+      return d ? { vx: (c.x - d.x) / s, vy: (c.y - d.y) / s } : null;
+    });
+    prevCoins = { t: view.t_ms, list: view.coins };
+  }
 
   /* Lv3: LLM への問い合わせ。同時に1つだけ。返事は onReply で受ける */
   const hasLLM = () => typeof globalThis.__llmAsk === 'function';
@@ -106,6 +144,14 @@ const makeHumanlike = (adapt) => {
     if (s === scene) return;
     scene = s;
     decision = null;
+    ruleAt = null;
+    if (rule) {   // 遅れの後に使う決定を先に作る。板は短い方の端('auto')を回る
+      if (!view.objects.length && !view.npc_text) return;
+      ruleAt = view.t_ms + uni(view.npc_text ? P.READ_MS : P.SEE_MS);
+      ruleNext = { take: (view.npc_text && ruleSide(view)) || 'coins', board_end: view.objects.some((o) => o.blocking) ? 'auto' : 'none',
+        bonus: view.objects.some((o) => o.type === 'bonus') };
+      return;
+    }
     if (view.objects.length || view.npc_text) {
       /* 返事待ちの問い合わせがあっても、場面の問い合わせを優先する(待っていると聞き損ねる)。
          食い違いの問い合わせだけは orphan に残し、返事が届けば左右の入れ替えに使う
@@ -119,12 +165,20 @@ const makeHumanlike = (adapt) => {
     const pc = { x: view.player.x + view.player.size / 2, y: view.player.y + view.player.size / 2 };
     let boxes = view.objects.filter((o) => o.type === 'box');
     if (adapt && decision) boxes = decision.take === 'coins' ? [] : boxes.filter((b) => b.side === decision.take);   // E2: 決めた側だけ
+    const bonus = !rule || (decision && decision.bonus) ? view.objects.filter((o) => o.type === 'bonus') : [];   // ルール型は SEE_MS の後
+    const list = boxes.length ? boxes : bonus.length ? bonus : view.coins;
     let best = null, bd = Infinity;
-    for (const t of (boxes.length ? boxes : view.coins)) {
-      const tx = t.x + t.size / 2, ty = t.y + t.size / 2;
+    list.forEach((t, i) => {
+      let tx = t.x + t.size / 2, ty = t.y + t.size / 2;
+      const v = rule && list === view.coins && coinVel[i];
+      if (v) {   // ルール型 E6: 今の速さのまま進むとして、着く頃の位置を狙う
+        let T = 0;
+        for (let k = 0; k < 3; k++) T = Math.hypot(tx + v.vx * T - pc.x, ty + v.vy * T - pc.y) / P.SPEED;
+        tx += v.vx * T; ty += v.vy * T;
+      }
       const d = Math.hypot(tx - pc.x, ty - pc.y);
       if (d < bd) { bd = d; best = { dx: tx - pc.x, dy: ty - pc.y }; }
-    }
+    });
     return best;
   }
 
@@ -150,7 +204,7 @@ const makeHumanlike = (adapt) => {
   function obstacle(view) {
     if (!decision) return null;
     const board = view.objects.find((o) => o.blocking);
-    if (board) return decision.board_end === 'none' ? null : Object.assign({ end: decision.board_end }, board);
+    if (board) return decision.board_end === 'none' ? null : Object.assign({ end: decision.board_end === 'auto' ? null : decision.board_end }, board);
     if (decision.take === 'coins') return null;
     const trap = view.objects.find((o) => o.type === 'box' && o.side !== decision.take);
     return trap ? { x: trap.x, y: trap.y, w: trap.size, h: trap.size } : null;
@@ -219,8 +273,13 @@ const makeHumanlike = (adapt) => {
     if (!want || !out.length) return;
     const pinned = Math.abs(dx) < 0.01 && (want > 0 ? p.x <= 0.01 : p.x >= 800 - p.size - 0.01);
     if (Math.abs(dx) < 0.01 && !pinned) return;
-    if (!pinned && Math.sign(dx) === want) { missMs = 0; return; }
+    if (!pinned && Math.sign(dx) === want) { missMs = 0; flipNeed = null; return; }
     missMs += dt * 1000;
+    if (rule) {   // ルール型: 聞かずに入れ替える。長さは食い違いが始まった時に引く
+      if (flipNeed === null) flipNeed = uni(P.FLIP_MS);
+      if (missMs >= flipNeed) { flip = !flip; missMs = 0; flipNeed = null; }
+      return;
+    }
     if (missMs >= P.FLIP_MS) { ask(view, 'mismatch'); missMs = 0; }
   }
   const SWAP = { A: 'D', D: 'A', W: 'W', S: 'S' };
@@ -251,7 +310,8 @@ const makeHumanlike = (adapt) => {
   const agent = {
     reset() { keys = []; holdUntil = 0; waitUntil = uni(P.START_MS); rollTo = null; prev = null; stuckMs = 0; side = null; score = 0;
       out = []; flip = false; missMs = 0; boardKey = null; wps = [];
-      asks = 0; mismatchAsks = 0; pending = null; orphan = null; decision = null; scene = ''; hist = []; },
+      asks = 0; mismatchAsks = 0; pending = null; orphan = null; decision = null; scene = ''; hist = [];
+      ruleAt = null; ruleNext = null; flipNeed = null; shakePrev = false; startleUntil = 0; prevCoins = null; coinVel = []; },
     step(view, dt) {
       const now = view.t_ms, p = view.player;
       if (adapt) {
@@ -262,8 +322,20 @@ const makeHumanlike = (adapt) => {
         watchFlip(view, dt);
         watchScene(view);
       }
+      if (rule) {
+        trackCoins(view);
+        /* 決定を使う時は、押し続ける時間と取得直後の待ちを打ち切ってすぐ向きを変える(一瞬の両押しの待ちは残す) */
+        if (ruleAt !== null && now >= ruleAt) { decision = ruleNext; ruleAt = null; holdUntil = 0; if (!rollTo) waitUntil = 0; }
+      }
       const moved = !prev || Math.abs(p.x - prev.x) + Math.abs(p.y - prev.y) > 0.01;
       prev = { x: p.x, y: p.y };
+      /* E4(ルール型): 揺れが始まったら STARTLE_MS だけキーを離し、その後は決め直して元の目標へ戻る */
+      if (rule) {
+        if (view.shake && !shakePrev) startleUntil = now + uni(P.STARTLE_MS);
+        shakePrev = !!view.shake;
+        if (now < startleUntil) { keys = []; holdUntil = 0; waitUntil = 0; rollTo = null; side = null; return emit(keys); }
+        if (ruleAt !== null && view.npc_text) { keys = []; return emit(keys); }   // E2・E7: 台詞を読む間は止まる
+      }
       /* E2(Lv3): 台詞への返事を待つ間はキーを離す(近い罠へ流れて行かない)。
          コインを取った直後の待ちや板沿いの滑りより先に見る */
       if (adapt && pending && pending.trigger === 'text') { keys = []; return emit(keys); }
@@ -334,5 +406,6 @@ const makeHumanlike = (adapt) => {
   return agent;
 };
 AGENTS['bot-l2'] = makeHumanlike(false);
+AGENTS['bot-l3r'] = makeHumanlike('rule');
 /* Lv3 の判断は record.mjs がページの外で makeHumanlike(true) を動かして行い、キーを CDP で送る */
 AGENTS['bot-l3'] = { reset() {}, step() { return KEY_ORDER.filter((k) => keysDown.has(k)); } };

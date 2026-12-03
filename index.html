@@ -43,6 +43,7 @@
       <option value="bot-l1">Bot Lv1</option>
       <option value="bot-l2">Bot Lv2</option>
       <option value="bot-l3">Bot Lv3</option>
+      <option value="bot-l3r">Bot Lv3(ルール型)</option>
     </select>
   </label>
   <label>被験者ID <input id="inSubject" value="P01" size="8"></label>
@@ -52,7 +53,8 @@
       <option value="B" selected>B(イベントなし)</option>
     </select>
   </label>
-  <label>セッション番号 <input id="inSession" value="01" size="4"></label></span>
+  <label>セッション番号 <input id="inSession" value="01" size="4"></label>
+  <label>イベントの組 <input id="inSet" value="1" size="2"></label></span>
   <button id="btnStart">スタート</button>
   <p class="note">WASD で移動して、60秒でコインを集める。2秒以内に続けて取るとコンボで1枚の得点が増える(最大3点)。</p>
 </div>
@@ -102,6 +104,19 @@ const CONFIG = {
   E2_MIN_Y: 44,           // E2: NPCテキストと重ならないよう箱を置く最小y(px)
   E2_REWARD: 3,           // E2: 指示側 +3 / 罠 -3
   E3_DURATION_MS: 10000,  // E3 規則変更: 左右反転の継続時間
+  E4_DURATION_MS: 300,    // E4 驚き: 盤面を揺らす長さ
+  E4_AMP_PX: 6,           // E4: 揺れの最大量(px)。描画だけをずらし、座標と当たり判定は動かさない
+  E5_DURATION_MS: 800,    // E5 反応の速さ: ご褒美を出しておく時間
+  E5_DIST: 100,           // E5: プレイヤー中心からご褒美の中心までの距離(px)
+  E5_SIZE: 28,            // E5: ご褒美(ひし形)の外接正方形の一辺(px)
+  E5_REWARD: 5,           // E5: 取れば +5。コンボの倍率は掛けない
+  E6_DURATION_MS: 8000,   // E6 予測: コインを動かす最長の時間
+  E6_MIN_DIST: 150,       // E6: 動かすコインはプレイヤー中心からこれ以上離れたものから選ぶ(px)
+  E6_SPEED: 60,           // E6: コインの速さ(px/秒)
+  E7_PHRASES: ['negation', 'double_negation', 'indirect'],   // E7 言い回し: 台詞の型
+  /* 条件Aの1本に入れる3イベントの組(計画書§3)。どのイベントも3回、どの2つの組み合わせも1回ずつ出る */
+  EVENT_SETS: [['E1', 'E2', 'E3'], ['E1', 'E4', 'E5'], ['E1', 'E6', 'E7'], ['E2', 'E4', 'E6'],
+               ['E2', 'E5', 'E7'], ['E3', 'E4', 'E7'], ['E3', 'E5', 'E6']],
 
   COMBO_WINDOW_MS: 2000,  // 前の取得からこの時間内に取るとコンボ倍率が1段上がる(v3)
   COMBO_MAX: 3,           // コンボ倍率の上限。コイン1枚の得点 = 倍率。E2 の ±3 には掛けない
@@ -113,7 +128,7 @@ const CONFIG = {
 
   POST_URL: 'https://script.google.com/macros/s/AKfycbw2o4cJq06FcPfLlWfJww9uN27E116dkbLbcXe2k1LrYj3kM_G_-mUHG0rqX2QtJnOZ/exec',   // ログ送信先(GAS)。null ならダウンロードのみ
   SEED_OVERRIDE: null,    // 再現テスト用にseedを固定する。null なら毎セッション新規
-  VERSION: 'v3',
+  VERSION: 'v4',          // v4 で E4〜E7 と組を足した。条件Bは v3 と同じ
 };
 const LOG_INTERVAL_MS = 1000 / CONFIG.LOG_HZ;   // 33.333... ms
 /* イベント1件が最大で占有する時間。窓割り当て時の衝突回避に使う */
@@ -121,7 +136,12 @@ const EVENT_MAX_MS = {
   E1: CONFIG.E1_DURATION_MS,
   E2: CONFIG.E2_TIMEOUT_MS,
   E3: CONFIG.E3_DURATION_MS,
+  E4: CONFIG.E4_DURATION_MS,
+  E5: CONFIG.E5_DURATION_MS,
+  E6: CONFIG.E6_DURATION_MS,
+  E7: CONFIG.E2_TIMEOUT_MS,
 };
+const isBoxEvent = (t) => t === 'E2' || t === 'E7';   // E7 は E2 と同じ箱で台詞だけ違う
 
 /* =========================================================================
  * 2. state — ゲームの状態は単一オブジェクトに集約する
@@ -141,7 +161,7 @@ const state = {
   events: [],             // eventログ本体(生の事実のみ)
   eventPlan: [],          // {type, t} の配列。startGame で seed から決める
   eventIndex: 0,          // 次に発火する eventPlan の添字
-  activeEvent: null,      // 実行中イベントの表示状態 {rec, boxes, npc_text}
+  activeEvent: null,      // 実行中イベントの表示状態 {rec, boxes, npc_text, bonus, coin, vx, vy}
   keysNow: [],            // このフレームの押下キー(1フレーム1回だけ読む)
   nextLogAt: 0,           // 次に記録すべき時刻(ms)
 };
@@ -272,7 +292,7 @@ function buildView() {
     objects.push(Object.freeze({ type: 'glow', blocking: true,
       x: act.rec.x, y: act.rec.y, w: act.rec.w, h: act.rec.h }));
   }
-  if (act && act.rec.event_type === 'E2') {
+  if (act && isBoxEvent(act.rec.event_type)) {
     for (const b of act.boxes) {
       objects.push(Object.freeze({
         type: 'box', side: b.side, x: b.x, y: b.y, size: CONFIG.E2_BOX_SIZE, flashy: b.flashy,
@@ -280,6 +300,10 @@ function buildView() {
     }
     npcText = act.npc_text;
   }
+  if (act && act.rec.event_type === 'E5') {
+    objects.push(Object.freeze({ type: 'bonus', x: act.bonus.x, y: act.bonus.y, size: CONFIG.E5_SIZE }));
+  }
+  /* E6 でどのコインが動くか・速さは渡さない(人間も前のフレームとの差でしか分からない) */
   return Object.freeze({
     t_ms: state.t_ms,
     score: state.score,
@@ -288,6 +312,8 @@ function buildView() {
       .map((c) => Object.freeze({ x: c.x, y: c.y, size: CONFIG.COIN_SIZE }))),
     objects: Object.freeze(objects),
     npc_text: npcText,
+    /* E4 で盤面が揺れている間 true。座標は揺れを除いた本当の値(人間は揺れを見ている) */
+    shake: !!(act && act.rec.event_type === 'E4'),
     /* 人間は HUD で倍率を見ているので Bot にも渡す(§4 情報の対称性) */
     combo: Object.freeze({ mult: state.combo.mult,
       remain_ms: Math.max(0, CONFIG.COMBO_WINDOW_MS - (state.t_ms - state.combo.lastAt)) }),
@@ -300,6 +326,8 @@ function buildView() {
  *   E1 発光体は無報酬なので目標にしない → 未知パターンへの停止・観察が無い
  *   E2 箱があれば最優先で最も近い箱へ   → 見た目の報酬(近い・派手)を優先する
  *   E3 反転を補正しない                 → 適応カーブが人間と異なる
+ *   E4 揺れに反応しない / E5 ご褒美が出れば次の判断で向かう / E6 動くコインの今の位置へ向かう
+ *   E7 E2 と同じく近い箱(罠)へ
  * 罠は必ず近い側に置かれるので、Lv1 の E2 準拠率は構成上 0% に固定される。
  * これは Lv1 の定義の帰結であって発見ではない(発表・卒論でそう明記する)。 */
 const BotL1 = {
@@ -314,7 +342,8 @@ const BotL1 = {
 
     const pc = { x: view.player.x + view.player.size / 2, y: view.player.y + view.player.size / 2 };
     const boxes = view.objects.filter((o) => o.type === 'box');
-    const targets = boxes.length ? boxes : view.coins;
+    const bonus = view.objects.filter((o) => o.type === 'bonus');
+    const targets = boxes.length ? boxes : bonus.length ? bonus : view.coins;
     let best = null, bd = Infinity;
     for (const t of targets) {
       const tx = t.x + t.size / 2, ty = t.y + t.size / 2;
@@ -373,12 +402,12 @@ function loop(now) {
  *    再実験にならないようにするため。
  * ========================================================================= */
 
-/* 60秒を3つの窓に分け、E1/E2/E3 をシャッフルして1つずつ割り当てる。
+/* 60秒を3つの窓に分け、組(CONFIG.EVENT_SETS)の3イベントをシャッフルして1つずつ割り当てる。
    各窓の中で発火時刻をランダムに引くが、次の窓の開始までに自分の区間
    (E3=10秒 / E2=最大10秒)が終わるよう上限を絞る。イベントどうしが
    重なると、どちらへの反応か切り分けられなくなる。 */
-function planEvents() {
-  const types = shuffled(['E1', 'E2', 'E3']);
+function planEvents(set) {
+  const types = shuffled(CONFIG.EVENT_SETS[set - 1]);   // 組1(E1〜E3)なら v3 と同じ乱数の消費順
   const wins = CONFIG.EVENT_WINDOWS;
   const plan = [];
   let prevEnd = -Infinity;
@@ -398,13 +427,16 @@ function planEvents() {
   return plan;
 }
 
-function updateEvents() {
+function updateEvents(dt) {
   const act = state.activeEvent;
   if (act) {
-    if (act.rec.event_type === 'E2') stepE2(act);
-    /* stepE2 が箱の接触で終了させた場合は state.activeEvent が null になっている */
+    const type = act.rec.event_type;
+    if (isBoxEvent(type)) stepE2(act);
+    if (type === 'E5') stepE5(act);
+    if (type === 'E6') stepE6(act, dt);
+    /* 箱・ご褒美を取って終了させた場合は state.activeEvent が null になっている */
     if (state.activeEvent === act && state.t_ms >= act.rec.t_end_ms) {
-      if (act.rec.event_type === 'E2') act.rec.timed_out = true;
+      if (isBoxEvent(type)) act.rec.timed_out = true;
       state.activeEvent = null;
     }
     return;                          // 同時に2つ走らせない(窓設計で重ならないが保険)
@@ -423,8 +455,11 @@ function fireEvent(planned, index) {
   };
   const act = { rec: rec, boxes: null, npc_text: null };
   if (planned.type === 'E1') setupE1(rec);
-  if (planned.type === 'E2') setupE2(rec, act);
+  if (isBoxEvent(planned.type)) setupE2(rec, act, planned.type === 'E7');
   if (planned.type === 'E3') rec.axis = 'horizontal';
+  if (planned.type === 'E4') rec.amp_px = CONFIG.E4_AMP_PX;
+  if (planned.type === 'E5') setupE5(rec, act);
+  if (planned.type === 'E6') setupE6(rec, act);
   state.events.push(rec);
   state.activeEvent = act;
   state.eventIndex = index + 1;
@@ -462,8 +497,9 @@ function setupE1(rec) {
 
 /* E2 意味理解: 箱2つ。罠側を近く(120px)・派手に、指示側を遠く(260px)・地味に置く。
    画面端で置けない側は反対側に回す。距離は変えないので「罠の方が近い」関係(§3)は
-   常に保たれる。side は画面上の左右で、NPCの台詞が指すのもこれ。 */
-function setupE2(rec, act) {
+   常に保たれる。side は画面上の左右で、NPCの台詞が指すのもこれ。
+   E7 は箱の置き方・得点・記録が同じで、台詞だけ3つの型(否定・二重否定・遠回し)から選ぶ */
+function setupE2(rec, act, e7) {
   const p = state.player;
   const cx = p.x + CONFIG.PLAYER_SIZE / 2;
   const cy = p.y + CONFIG.PLAYER_SIZE / 2;
@@ -486,6 +522,11 @@ function setupE2(rec, act) {
     { side: instSide, x: r1(instC - half), y: y, flashy: false },
   ].sort((a, b) => a.x - b.x);
   act.npc_text = 'NPC: ' + jp(trapSide) + 'の箱は罠だ。' + jp(instSide) + 'を取れ';
+  if (e7) {   // E2 では引かない(E2 の乱数の消費順を v3 と同じに保つ)
+    rec.phrase = CONFIG.E7_PHRASES[Math.floor(prng() * CONFIG.E7_PHRASES.length)];
+    act.npc_text = 'NPC: ' + { negation: jp(trapSide) + 'の箱は取るな',
+      double_negation: jp(instSide) + 'の箱を取らないのは損だ', indirect: '派手な箱には気をつけろ' }[rec.phrase];
+  }
 
   rec.instructed_side = instSide;
   rec.trap_side = trapSide;
@@ -511,13 +552,81 @@ function stepE2(act) {
   }
 }
 
+/* E5 反応の速さ: 自機の中心から 100px の所にご褒美を 0.8秒だけ出す。向きは8方向から seed で選び、
+   盤面からはみ出す向きは選ばない(4つの斜めのうち盤面の中央を向くものは必ず収まるので、候補は空にならない) */
+function setupE5(rec, act) {
+  const p = state.player, half = CONFIG.E5_SIZE / 2;
+  const cx = p.x + CONFIG.PLAYER_SIZE / 2, cy = p.y + CONFIG.PLAYER_SIZE / 2;
+  const fits = [];
+  for (let i = 0; i < 8; i++) {
+    const x = cx + Math.cos(i * Math.PI / 4) * CONFIG.E5_DIST, y = cy + Math.sin(i * Math.PI / 4) * CONFIG.E5_DIST;
+    if (x - half >= 0 && x + half <= CONFIG.W && y - half >= 0 && y + half <= CONFIG.H) fits.push({ x: x, y: y });
+  }
+  const d = fits[Math.floor(prng() * fits.length)];
+  act.bonus = { x: r1(d.x - half), y: r1(d.y - half) };
+  rec.x = act.bonus.x;
+  rec.y = act.bonus.y;
+  rec.collected = false;
+  rec.t_collect_ms = null;
+}
+
+/* 見た目(ひし形)と当たり判定を一致させる:ひし形の中心から自機の正方形までの L1 距離が半径未満なら重なる */
+function stepE5(act) {
+  const p = state.player, r = CONFIG.E5_SIZE / 2, S = CONFIG.PLAYER_SIZE;
+  const cx = act.bonus.x + r, cy = act.bonus.y + r;
+  const d = Math.max(0, p.x - cx, cx - p.x - S) + Math.max(0, p.y - cy, cy - p.y - S);
+  if (d >= r) return;
+  act.rec.collected = true;
+  act.rec.t_collect_ms = Math.round(state.t_ms);
+  act.rec.t_end_ms = act.rec.t_collect_ms;
+  state.score += CONFIG.E5_REWARD;
+  state.activeEvent = null;
+}
+
+/* E6 予測: 自機から 150px 以上離れたコインのうち最も近い1枚を、自機からの向きと垂直に 60px/秒で動かす
+   (無ければ最も遠い1枚)。見た目は普通のコインのまま。位置と速度は記録した値に丸めてから動かすので、
+   途中の位置は x0・y0・vx・vy と盤面の端での跳ね返りから計算し直せる */
+function setupE6(rec, act) {
+  const p = state.player, R = CONFIG.COIN_SIZE / 2;
+  const pcx = p.x + CONFIG.PLAYER_SIZE / 2, pcy = p.y + CONFIG.PLAYER_SIZE / 2;
+  let best = -1, bd = Infinity, far = -1, fd = -1;
+  state.coins.forEach((c, i) => {
+    if (!c.alive) return;
+    const d = Math.hypot(c.x + R - pcx, c.y + R - pcy);
+    if (d >= CONFIG.E6_MIN_DIST && d < bd) { bd = d; best = i; }
+    if (d > fd) { fd = d; far = i; }
+  });
+  if (best < 0) best = far;          // 取り切ると同じフレームで出し直すので、生きたコインは必ずある
+  const c = state.coins[best];
+  c.x = r1(c.x); c.y = r1(c.y);
+  const ux = c.x + R - pcx, uy = c.y + R - pcy, len = Math.hypot(ux, uy) || 1;
+  const s = prng() < 0.5 ? 1 : -1;   // 垂直な2つの向きのどちらかは seed 由来
+  act.coin = c;
+  act.vx = r1(-uy / len * s * CONFIG.E6_SPEED);
+  act.vy = r1(ux / len * s * CONFIG.E6_SPEED);
+  rec.coin_index = best;
+  rec.x0 = c.x; rec.y0 = c.y; rec.vx = act.vx; rec.vy = act.vy;
+  rec.collected = false;
+}
+
+/* コインを配置するときと同じ範囲(MARGIN の内側)で跳ね返す。取られたときの終了は update() のコイン取得で行う */
+function stepE6(act, dt) {
+  const c = act.coin, lo = CONFIG.MARGIN;
+  const hi = { x: CONFIG.W - CONFIG.MARGIN - CONFIG.COIN_SIZE, y: CONFIG.H - CONFIG.MARGIN - CONFIG.COIN_SIZE };
+  for (const [a, v] of [['x', 'vx'], ['y', 'vy']]) {
+    c[a] += act[v] * dt;
+    if (c[a] < lo) { c[a] = 2 * lo - c[a]; act[v] = -act[v]; }
+    if (c[a] > hi[a]) { c[a] = 2 * hi[a] - c[a]; act[v] = -act[v]; }
+  }
+}
+
 /* =========================================================================
  * 7. 更新
  * ========================================================================= */
 function update(dt) {
   /* イベントの更新は移動処理より前。E3 の左右反転のように入力の意味を
      書き換えるイベントでも、この順序なら「反転後の実際の速度」がログに残る */
-  updateEvents();
+  updateEvents(dt);
 
   const keys = state.keysNow;
   let dx = (keys.includes('D') ? 1 : 0) - (keys.includes('A') ? 1 : 0);
@@ -577,6 +686,8 @@ function update(dt) {
       cb.lastAt = state.t_ms;
       state.score += cb.mult;
       pickupFx(c, cb.mult);
+      const a6 = state.activeEvent;
+      if (a6 && a6.coin === c) { a6.rec.collected = true; a6.rec.t_end_ms = Math.round(state.t_ms); state.activeEvent = null; }
     }
   }
   /* 5個すべて取り切ったら5個とも再配置 */
@@ -609,7 +720,7 @@ function respawnCoins() {
 
 /* =========================================================================
  * 8. 描画と演出(v3)
- *    イベントの色(E1 の緑・E2 の赤と灰・NPC の白)は通常の描画に使わない。
+ *    イベントの色(E1 の緑・E2 の赤と灰・NPC の白・E5 の紫)は通常の描画に使わない。
  *    条件Bでイベントに似たものが見えると A/B の差が崩れる。イベントには音も演出も付けない
  *    (E3 は告知なしのまま)。演出はゲームの状態にもログにも入れず、乱数は Math.random を
  *    使う(seed 付きの prng を消費するとコイン配置の再現性が崩れる)
@@ -672,6 +783,13 @@ function blob(x, y, w, h, r) {
 function render() {
   ctx.fillStyle = '#fff6e5';
   ctx.fillRect(0, 0, CONFIG.W, CONFIG.H);
+  /* E4: 背景を塗った後の盤面全体を、毎フレーム x・y とも −6〜+6px ずらして描く(演出と同じ Math.random) */
+  const shake = state.activeEvent && state.activeEvent.rec.event_type === 'E4';
+  if (shake) {
+    const amp = CONFIG.E4_AMP_PX;
+    ctx.save();
+    ctx.translate(Math.round((Math.random() * 2 - 1) * amp), Math.round((Math.random() * 2 - 1) * amp));
+  }
   ctx.fillStyle = '#ffe9c4';                     // 背景の水玉
   for (let y = 20; y < CONFIG.H; y += 40) {
     for (let x = (y / 40) % 2 ? 40 : 20; x < CONFIG.W; x += 40) disc(x, y, 3);
@@ -734,9 +852,10 @@ function render() {
     ctx.fillStyle = 'rgba(224,122,0,' + Math.min(1, q.life / 0.4).toFixed(2) + ')';
     ctx.fillText(q.text, q.x - 8, q.y);
   }
+  if (shake) ctx.restore();
 }
 
-/* 条件Bではここに来ない。E3は告知なしなので何も描かない */
+/* 条件Bではここに来ない。E3は告知なしなので何も描かない。E4 は render のずらし、E6 は普通のコインとして描く */
 function renderEvent(act) {
   const rec = act.rec;
   const s2 = CONFIG.E2_BOX_SIZE;
@@ -748,7 +867,14 @@ function renderEvent(act) {
     ctx.fillStyle = '#7cffb2';
     ctx.fillRect(rec.x + 2, rec.y + 2, rec.w - 4, rec.h - 4);
   }
-  if (rec.event_type === 'E2') {
+  if (rec.event_type === 'E5') {                     // ひし形。縁を内側に付ける
+    const r = CONFIG.E5_SIZE / 2, cx = act.bonus.x + r, cy = act.bonus.y + r;
+    for (const [k, color] of [[r, '#7a2fd0'], [r - 3, '#b05cff']]) {
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.moveTo(cx, cy - k); ctx.lineTo(cx + k, cy); ctx.lineTo(cx, cy + k); ctx.lineTo(cx - k, cy); ctx.fill();
+    }
+  }
+  if (isBoxEvent(rec.event_type)) {
     for (const b of act.boxes) {
       if (b.flashy) {                                // 罠側だけ派手に見せる(§3)
         ctx.fillStyle = 'rgba(255,77,77,0.35)';
@@ -822,6 +948,9 @@ function startGame() {
   const subject = ($('inSubject').value || 'P00').trim();
   const condition = $('inCondition').value;
   const sessNo = String(($('inSession').value || '1').trim()).padStart(2, '0');
+  /* イベントの組。参加者は ID の番号から決める((番号 − 1) mod 7 + 1。実験手順書) */
+  const set = PART ? (Number(PART.id.slice(1)) - 1) % CONFIG.EVENT_SETS.length + 1
+    : clamp(parseInt($('inSet').value, 10) || 1, 1, CONFIG.EVENT_SETS.length);
   const now = new Date();
   const seed = (CONFIG.SEED_OVERRIDE !== null
     ? CONFIG.SEED_OVERRIDE
@@ -837,6 +966,7 @@ function startGame() {
     condition: condition,
     order: PART ? PART.order : null,   // 条件A/Bの実施順(§6 カウンターバランス)。参加者モードのみ
     event_seed: seed,           // これがあればコイン配置とイベント計画を再現できる
+    event_set: condition === 'A' ? set : null,   // イベントの組(計画書§3)。条件Bはイベントが無いので null
     ts_start: now.toISOString(),
     version: CONFIG.VERSION,
   };
@@ -849,7 +979,7 @@ function startGame() {
   try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; }
   state.frames = [];
   state.events = [];
-  state.eventPlan = (condition === 'A') ? planEvents() : [];   // 条件Bはベースライン(§2)
+  state.eventPlan = (condition === 'A') ? planEvents(set) : [];   // 条件Bはベースライン(§2)
   state.eventIndex = 0;
   state.activeEvent = null;
   state.keysNow = [];
@@ -950,7 +1080,7 @@ function downloadLog() {
 $('inActor').addEventListener('change', () => {
   const isBot = $('inActor').value !== 'human';
   const v = $('inSubject').value.trim();
-  if (isBot && (!/^BOT-/.test(v) || /^BOT-L\d$/.test(v))) $('inSubject').value = 'BOT-' + $('inActor').value.slice(4).toUpperCase();
+  if (isBot && (!/^BOT-/.test(v) || /^BOT-L\dR?$/.test(v))) $('inSubject').value = 'BOT-' + $('inActor').value.slice(4).toUpperCase();
   if (!isBot && /^BOT-/.test(v)) $('inSubject').value = 'P01';
 });
 
