@@ -11,6 +11,11 @@
   #hud { font-size: 20px; margin-bottom: 8px; display: flex; align-items: center; gap: 28px; width: 800px; }
   #hudCombo { color: var(--sub); min-width: 7em; }
   #hudCombo.on { color: var(--gold); font-weight: bold; }
+  /* 台詞の帯。v4 までは盤面の上端 40px に重ねて描いていて、上端にいる自機が隠れた(研究ノート 12/3)。
+     盤面の外に高さを取っておき、台詞が無い間も空けておく(盤面の位置を動かさない) */
+  #npc { width: 800px; height: 40px; margin-bottom: 6px; padding: 0 16px; border-radius: 10px;
+         font-size: 16px; line-height: 40px; color: #ffffff; white-space: nowrap; overflow: hidden; }
+  #npc.on { background: #483f57; }
   #btnMute { margin-left: auto; font-size: 13px; padding: 3px 10px; }
   canvas { border-radius: 14px; background: #fff6e5; display: block; box-shadow: 0 0 0 2px var(--line), 0 6px 20px rgba(160,120,60,0.15); }
   .panel { border: 2px solid var(--line); border-radius: 14px; background: var(--panel); padding: 12px 16px; margin-top: 12px; width: 800px; }
@@ -34,6 +39,7 @@
   <button id="btnMute">音: オン</button>
 </div>
 
+<div id="npc"></div>
 <canvas id="cv" width="800" height="600"></canvas>
 
 <div id="startPanel" class="panel">
@@ -128,7 +134,7 @@ const CONFIG = {
 
   POST_URL: 'https://script.google.com/macros/s/AKfycbw2o4cJq06FcPfLlWfJww9uN27E116dkbLbcXe2k1LrYj3kM_G_-mUHG0rqX2QtJnOZ/exec',   // ログ送信先(GAS)。null ならダウンロードのみ
   SEED_OVERRIDE: null,    // 再現テスト用にseedを固定する。null なら毎セッション新規
-  VERSION: 'v4',          // v4 で E4〜E7 と組を足した。条件Bは v3 と同じ
+  VERSION: 'v5',          // v4 で E4〜E7 と組、v5 で台詞の帯を盤面の外へ出した。条件Bは v3 と同じ
 };
 const LOG_INTERVAL_MS = 1000 / CONFIG.LOG_HZ;   // 33.333... ms
 /* イベント1件が最大で占有する時間。窓割り当て時の衝突回避に使う */
@@ -181,7 +187,7 @@ function fitCanvas() {
   const scale = Math.max(0.5, Math.min((vw - 32) / CONFIG.W, (vh - 160) / CONFIG.H));
   const w = Math.round(CONFIG.W * scale);
   cv.style.width = w + 'px'; cv.style.height = Math.round(CONFIG.H * scale) + 'px';
-  for (const id of ['hud', 'startPanel', 'endPanel']) $(id).style.width = w + 'px';
+  for (const id of ['hud', 'npc', 'startPanel', 'endPanel']) $(id).style.width = w + 'px';
   cv.width = Math.round(CONFIG.W * scale * dpr); cv.height = Math.round(CONFIG.H * scale * dpr);
   ctx.setTransform(cv.width / CONFIG.W, 0, 0, cv.height / CONFIG.H, 0, 0);
 }
@@ -815,6 +821,8 @@ function render() {
 
   const act = state.activeEvent;
   if (act) renderEvent(act);
+  const line = act && isBoxEvent(act.rec.event_type) ? act.npc_text : '';   // イベント終了まで出し続ける
+  if ($('npc').textContent !== line) { $('npc').textContent = line; $('npc').classList[line ? 'add' : 'remove']('on'); }
 
   /* 自機(水色のスライム)。輪郭は当たり判定(PLAYER_SIZE 四方)いっぱいで、外へはみ出させない
      (見た目=当たり判定)。目は最後に動いた向きを見る。残像は後ろに薄く引くだけ */
@@ -886,11 +894,6 @@ function renderEvent(act) {
       ctx.fillStyle = '#8a8a8a';
       ctx.fillRect(b.x + 2, b.y + 2, s2 - 4, s2 - 4);
     }
-    ctx.fillStyle = 'rgba(40,30,60,0.85)';           // 明るい背景で白い文字が読めるよう帯を敷く
-    ctx.fillRect(0, 0, CONFIG.W, 40);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '16px system-ui, sans-serif';
-    ctx.fillText(act.npc_text, 16, 26);              // イベント終了まで出し続ける
   }
 }
 
@@ -1008,6 +1011,7 @@ function endGame() {
   state.phase = 'ended';
   if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
   keysDown.clear();
+  $('npc').textContent = ''; $('npc').classList.remove('on');   // 台詞の途中で終わったとき
 
   /* 生ログだけを吐く。特徴量計算・準拠判定はPython側(§5) */
   const payload = { session: state.session, frames: state.frames, events: state.events };
