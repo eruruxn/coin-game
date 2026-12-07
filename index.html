@@ -1095,7 +1095,11 @@ function setPart(n, note) {   // n 本目(0始まり)。値は開始パネルに
   $('inActor').value = 'human'; $('inSubject').value = PART.id; $('inCondition').value = PART.order[n];
   $('inSession').value = '0' + (n + 1); $('btnNext').classList[n ? 'add' : 'remove']('hidden'); $('endNote').textContent = note;
 }
-const nextSession = () => { setPart(1, 'アンケートの「2本目」に戻ってください。このタブは閉じてかまいません。'); startGame(); };
+/* 「次へ」ではまだ始めない。アンケートから戻った直後にいきなり始まると、2本目の出だしが乱れる */
+const nextSession = () => {
+  setPart(1, 'アンケートの「2本目」に戻ってください。このタブは閉じてかまいません。');
+  $('endPanel').classList.add('hidden'); $('startPanel').classList.remove('hidden');
+};
 if (PART) { setPart(0, 'アンケートの「1本目」に答えてから「次へ」を押してください。'); $('setup').classList.add('hidden'); $('jsonOut').classList.add('hidden'); }
 $('btnStart').addEventListener('click', startGame);
 $('btnNext').addEventListener('click', nextSession);
